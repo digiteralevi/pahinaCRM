@@ -329,7 +329,7 @@ function modal(html, opts = {}) {
   ov.innerHTML = `<div class="md glass ${opts.wide ? 'wide' : ''}" role="dialog" aria-modal="true">${html}</div>`;
   ov.addEventListener('mousedown', (e) => { if (e.target === ov && !opts.sticky) closeModal(); });
   document.body.appendChild(ov);
-  const f = ov.querySelector('input.in:not([type=hidden]),textarea.in,select.in'); if (f && !opts.nofocus && window.innerWidth > 860) setTimeout(() => f.focus(), 30);
+  const f = ov.querySelector('input.in:not([type=hidden]),textarea.in,select.in'); if (f && !opts.nofocus && window.innerWidth > 860) setTimeout(() => { if (!ov.contains(document.activeElement)) f.focus(); }, 30);
   return ov.firstElementChild;
 }
 function closeModal() { const o = $('#ov'); if (o) o.remove(); }
@@ -1538,14 +1538,23 @@ async function setApps(sv) {
   const ro = !can.admin();
   const nm = { book: 'Pahina Book', orders: 'Orders + Stock', ai: 'Pahina AI' };
   sv.innerHTML = `<div class="glass card"><div class="h2">Connected Pahina apps</div><p class="small muted">Tick what belongs to <b>${esc(S.ws.name)}</b>. Their bookings, orders and AI chat leads then become contacts here automatically, with a timeline entry. Paid orders and bookings count as collected revenue.</p>
-    ${items.length ? `<div class="list">${items.map((x, i) => { const here = x.workspace_id === S.ws.id; const other = x.workspace_id && !here; return `<label class="li"><input type="checkbox" class="chk" data-li="${i}" ${here ? 'checked' : ''} ${ro ? 'disabled' : ''}><div style="flex:1"><b>${esc(x.name)}</b><div class="small faint">${nm[x.app]}${other ? ', now linked to another workspace (ticking moves it here)' : ''}</div></div>${here ? '<span class="pill">Connected</span>' : ''}</label>`; }).join('')}</div>` : emptyState('link', 'No Pahina apps found', 'Create a business in Pahina Book, a shop in Orders + Stock, or a bot in Pahina AI first (same login). Then come back here.', `<a class="btn" href="${CONNECT_URL}" target="_blank" rel="noopener">Open Pahina Connect ${I('ext')}</a>`)}
-    <div class="small faint" style="margin-top:10px">Only new bookings, orders and leads are added (from the moment you connect). Orders without an email or phone are skipped. AI bots can only be linked by the main admin email.</div></div>`;
+    ${items.length ? `<div class="list">${items.map((x, i) => { const here = x.workspace_id === S.ws.id; const other = x.workspace_id && !here; return `<label class="li"><input type="checkbox" class="chk" data-li="${i}" ${here ? 'checked' : ''} ${ro ? 'disabled' : ''}><div style="flex:1"><b>${esc(x.name)}</b><div class="small faint">${nm[x.app]}${other ? ', now linked to another workspace (ticking moves it here)' : ''}</div></div>${here ? `<span class="pill">Connected</span>${ro ? '' : `<button class="btn sm" data-imp="${i}" type="button">${I('upload')} Import past records</button>`}` : ''}</label>`; }).join('')}</div>` : emptyState('link', 'No Pahina apps found', 'Create a business in Pahina Book, a shop in Orders + Stock, or a bot in Pahina AI first (same login). Then come back here.', `<a class="btn" href="${CONNECT_URL}" target="_blank" rel="noopener">Open Pahina Connect ${I('ext')}</a>`)}
+    <div class="small faint" style="margin-top:10px">New bookings, orders and leads come in by themselves from the moment you connect. Click <b>Import past records</b> once to also add the older ones (up to 5,000 per app, with their original dates; no follow-up tasks are made for old records, and clicking it again never doubles anything). Orders without an email or phone are skipped. AI bots can only be linked by the main admin email.</div></div>
+    <div class="glass card" style="margin-top:12px"><div class="h2">Pahina Store</div><p class="small muted" style="margin-top:-4px">Pahina Store runs on its own server (Firebase + Vercel), so it connects with a secret code instead of a tick box. Its orders, payments, shipping updates and refunds then come in by themselves. Set it up in <a href="#/settings/capture">Lead forms & webhooks</a>, step 4.</p></div>`;
   if (ro) return;
+  $$('[data-imp]').forEach((b) => b.onclick = async (e) => {
+    e.preventDefault(); e.stopPropagation();
+    const x = items[+b.dataset.imp];
+    if (!await confirmBox('Import past records?', `Older ${x.app === 'book' ? 'bookings' : x.app === 'orders' ? 'orders' : 'chat leads'} of <b>${esc(x.name)}</b> become contacts here, with their original dates. Paid ones count as collected revenue. Nothing is doubled if you click it again.`, { ok: 'Import' })) return;
+    b.disabled = true; b.innerHTML = '<span class="spin"></span> Importing...';
+    try { const r = await rpc('crm_import_source', { p_ws: S.ws.id, p_app: x.app, p_scope: x.id }); toast(`Done: ${r.checked} checked, ${r.added} added${r.paid ? ', ' + r.paid + ' paid' : ''}.`); setApps(sv); }
+    catch (er) { b.disabled = false; b.innerHTML = I('upload') + ' Import past records'; fail(er); }
+  });
   $$('[data-li]').forEach((cb) => cb.onchange = async () => { const x = items[+cb.dataset.li]; try { await rpc('crm_link_source', { p_ws: S.ws.id, p_app: x.app, p_scope: x.id, p_on: cb.checked }); toast(cb.checked ? 'Connected.' : 'Disconnected.'); setApps(sv); } catch (e) { cb.checked = !cb.checked; toast(/NOT_OWNER/.test(e.message) ? 'Only the account that owns this app can link it.' : friendlyError(e), true); } });
 }
 async function setCapture(sv) {
   if (!can.admin()) { sv.innerHTML = '<div class="note">Only Owners and Admins can see the form key.</div>'; return; }
-  let key = ''; try { key = await rpc('crm_workspace_key', { p_ws: S.ws.id }); } catch (e) { return fail(e); }
+  let key = '', hasSrv = false; try { key = await rpc('crm_workspace_key', { p_ws: S.ws.id }); hasSrv = await rpc('crm_has_server_secret', { p_ws: S.ws.id }).catch(() => false); } catch (e) { return fail(e); }
   const code = 'PCRM1.' + b64e(JSON.stringify({ u: S.cfg.url, k: S.cfg.anonKey, w: key }));
   const endpoint = S.cfg.url.replace(/\/+$/, '') + '/rest/v1/rpc/crm_capture';
   const sample = JSON.stringify({ p_key: key, p_data: { name: 'Juan Dela Cruz', email: 'juan@example.com', phone: '09171234567', source: 'Facebook Lead Ad', reference: 'unique-id-from-your-tool', message: 'Interested in your service', tags: ['Facebook Lead'] } }, null, 2);
@@ -1560,6 +1569,12 @@ async function setCapture(sv) {
       <div class="code" style="margin-top:8px">${esc(sample)}</div>
       <div class="small muted" style="margin-top:6px">Needs <b>email</b> or <b>phone</b>. Send the same <b>reference</b> again and it is not added twice. Any extra fields are saved on the timeline. Max 20 sends per visitor per 10 minutes.</div>
       <div class="row" style="margin-top:8px"><button class="btn" id="cep">${I('copy')} Copy URL</button><button class="btn" id="cak">${I('copy')} Copy anon key</button><button class="btn" id="cbd">${I('copy')} Copy sample body</button></div></div>
+    <div class="glass card" style="margin-top:12px"><div class="h2">4. Pahina Store (orders and payments)</div>
+      <p class="small muted" style="margin-top:-4px">Every Pahina Store order, PayMongo payment, shipping update and refund comes in by itself. Paid orders count as collected revenue. This uses a <b>secret</b> code, because it can mark orders as paid. Keep it private, like a password.</p>
+      <div id="srvBox">${hasSrv ? '<div class="note small">A Store connection code was already made. Make a new one only if you lost it or think someone else saw it (the old one stops working).</div>' : ''}</div>
+      <div class="row" style="margin-top:8px"><button class="btn ${hasSrv ? '' : 'pri'}" id="srvMake">${I('shield')} ${hasSrv ? 'Make a new Store code' : 'Make Store connection code'}</button></div>
+      <ol class="small" style="padding-left:18px;margin:10px 0 0;line-height:1.8"><li>Click the button and copy the code.</li><li>Open <b>vercel.com</b>, then your Pahina Store <b>backend</b> project, then <b>Settings</b>, <b>Environment Variables</b>.</li><li>Key: <kbd>PAHINA_CRM_SERVER_CODE</kbd>. Value: paste the code. Click <b>Save</b>.</li><li>Open <b>Deployments</b>, click the three dots of the top one, then <b>Redeploy</b>.</li><li>Make a test order in your store. It shows up in Contacts.</li></ol>
+      <div class="small faint" style="margin-top:6px">Needs the Pahina Store backend from December 2026 or newer (re-download the store files in the Store guide, then upload <kbd>backend/lib/orders.js</kbd>). Also works for your own server or n8n: POST to <span style="word-break:break-all">${esc(S.cfg.url.replace(/\/+$/, ''))}/rest/v1/rpc/crm_server_event</span> with p_key, p_secret and p_data.</div></div>
     <div class="glass card" style="margin-top:12px"><div class="h2">Form key</div><p class="small muted" style="margin-top:-4px">The form key only lets people <b>add</b> leads to this workspace. It cannot read anything. If spam starts, make a new key (then update your pages and tools).</p><button class="btn danger" id="rk">${I('refresh')} Make a new form key</button></div>`;
   const cp = (t, w) => navigator.clipboard.writeText(t).then(() => toast(w + ' copied.'), () => toast('Could not copy. Select and copy by hand.', true));
   $('#cc').onclick = () => cp(code, 'CRM code'); $('#ce').onclick = () => cp(embed, 'Embed code'); $('#cep').onclick = () => cp(endpoint, 'URL'); $('#cak').onclick = () => cp(S.cfg.anonKey, 'Anon key'); $('#cbd').onclick = () => cp(sample, 'Sample body');
@@ -1570,6 +1585,16 @@ async function setCapture(sv) {
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).message || 'HTTP ' + r.status);
       $('#ctr').innerHTML = 'Received. <a href="#/contacts">Open Contacts</a> to see "Test Lead".'; refreshNotifs();
     } catch (e) { $('#ctr').textContent = 'Not received: ' + friendlyError(e); }
+  };
+  $('#srvMake').onclick = async () => {
+    if (hasSrv && !await confirmBox('Make a new Store code?', 'The old code stops working right away. You must paste the new code in Vercel and redeploy your store backend.', { ok: 'Make new code', danger: true })) return;
+    try {
+      const sec = await rpc('crm_new_server_secret', { p_ws: S.ws.id });
+      const scode = 'PCRMS1.' + b64e(JSON.stringify({ u: S.cfg.url, k: S.cfg.anonKey, w: key, s: sec }));
+      $('#srvBox').innerHTML = `<div class="note warn small" style="margin-bottom:8px"><b>Copy it now.</b> For your safety it is shown only once.</div><div class="code">${esc(scode)}</div><div class="row" style="margin-top:8px"><button class="btn pri" id="srvCopy">${I('copy')} Copy Store code</button></div>`;
+      $('#srvCopy').onclick = () => cp(scode, 'Store code');
+      hasSrv = true; $('#srvMake').innerHTML = I('shield') + ' Make a new Store code'; $('#srvMake').classList.remove('pri');
+    } catch (e) { fail(e); }
   };
   $('#rk').onclick = async () => { if (!await confirmBox('Make a new form key?', 'The old key stops working right away. Pages and tools using it will stop sending leads until you paste the new code.', { ok: 'Make new key', danger: true })) return; try { await rpc('crm_new_workspace_key', { p_ws: S.ws.id }); toast('New key made. Update your pages and tools.'); setCapture(sv); } catch (e) { fail(e); } };
 }
