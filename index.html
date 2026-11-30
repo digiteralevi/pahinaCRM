@@ -221,7 +221,7 @@ html.pahina-dark #pahina-bg{--pahina-ov:linear-gradient(rgba(7,10,22,.80),rgba(7
    Every permission is enforced by the database (Suite Engine v1.3,
    Part 5). This page only shows what the database allows.
    ===================================================================== */
-const VERSION = '1.0';
+const VERSION = '1.2';
 const CONNECT_URL = 'https://pahinaconnect.vercel.app/';
 const HELP_URL = 'https://www.messenger.com/t/118441451362301/';
 const CFG_KEY = 'pahina-crm-cfg';
@@ -432,6 +432,15 @@ async function openWorkspace(id, first) {
   if (first && (!location.hash || location.hash === '#/login' || location.hash === '#/')) location.hash = '#/dashboard';
   route();
   refreshNotifs();
+  startTickBackup();
+}
+let tickTimer = null;
+async function startTickBackup() {
+  if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+  try {
+    const st = await rpc('crm_email_status', { p_ws: S.ws.id });
+    if (st && st.scheduler === false) { const run = () => { if (document.visibilityState === 'visible' && S.ws) rpc('crm_tick_ws', { p_ws: S.ws.id }).catch(() => {}); }; run(); tickTimer = setInterval(run, 60000); }
+  } catch (e) { /* older engine: no automations yet */ }
 }
 async function loadMeta() {
   const w = S.ws.id;
@@ -549,13 +558,13 @@ async function renderCreateWorkspace(firstTime) {
 /* ---------------- shell ---------------- */
 const NAV = [
   ['dashboard', 'Dashboard', 'dash'], ['contacts', 'Contacts', 'users'], ['leads', 'Leads', 'lead'], ['pipeline', 'Pipelines', 'pipe'],
-  ['tasks', 'Tasks & Follow-ups', 'task'], ['reports', 'Reports', 'chart'], ['settings', 'Settings', 'gear']
+  ['tasks', 'Tasks & Follow-ups', 'task'], ['automations', 'Automations', 'refresh'], ['reports', 'Reports', 'chart'], ['settings', 'Settings', 'gear']
 ];
 function renderShell() {
   $('#app').innerHTML = `<div class="shell" id="shell">
     <aside class="side glass" id="side">
       <div class="brand"><div class="logo">${I('users')}</div><div><b>Pahina CRM</b><small>${esc(ROLE_NAME[S.role] || '')} access</small></div></div>
-      <nav class="nav" id="nav">${NAV.map(([k, n, ic]) => `<a href="#/${k}" data-k="${k}">${I(ic)}<span>${n}</span>${k === 'tasks' ? '<span class="bdg" id="odb" hidden></span>' : ''}</a>`).join('')}
+      <nav class="nav" id="nav">${NAV.filter(([k]) => k !== 'automations' || can.admin()).map(([k, n, ic]) => `<a href="#/${k}" data-k="${k}">${I(ic)}<span>${n}</span>${k === 'tasks' ? '<span class="bdg" id="odb" hidden></span>' : ''}</a>`).join('')}
         <div class="sep">Pahina Suite</div>
         <a href="${CONNECT_URL}" target="_blank" rel="noopener">${I('link')}<span>Pahina Connect</span></a>
         <a href="${HELP_URL}" target="_blank" rel="noopener">${I('mail')}<span>Help</span></a></nav>
@@ -601,12 +610,12 @@ function route() {
   if (!S.ws || !$('#content')) return;
   const h = location.hash.replace(/^#\/?/, '') || 'dashboard';
   const [page, arg] = h.split('/');
-  $$('#nav a[data-k]').forEach((a) => a.classList.toggle('on', a.dataset.k === page || (page === 'contact' && a.dataset.k === 'contacts')));
-  closeModal(); closeDD();
+  $$('#nav a[data-k]').forEach((a) => a.classList.toggle('on', a.dataset.k === page || (page === 'contact' && a.dataset.k === 'contacts') || (page === 'automation' && a.dataset.k === 'automations')));
+  closeModal(); closeDD(); window.onbeforeunload = null;
   const c = $('#content'); c.scrollTop = 0;
   c.innerHTML = '<div class="loading"><span class="spin"></span> Loading...</div>';
   S.page = page;
-  const pages = { dashboard: pageDashboard, contacts: () => pageContacts('all'), leads: () => pageContacts('leads'), contact: () => pageContact(arg), pipeline: pageDeals, tasks: pageTasks, reports: pageReports, settings: () => pageSettings(arg || 'general') };
+  const pages = { dashboard: pageDashboard, contacts: () => pageContacts('all'), leads: () => pageContacts('leads'), contact: () => pageContact(arg), pipeline: pageDeals, tasks: pageTasks, automations: () => pageAutomations(arg), automation: () => pageAutomation(arg), reports: pageReports, settings: () => pageSettings(arg || 'general') };
   (pages[page] || pageDashboard)().catch(fail);
 }
 
@@ -990,7 +999,7 @@ function importModal() {
         let created = 0, updated = 0, errors = [];
         for (let i = 0; i < mapped.length; i += 500) {
           btn.innerHTML = `<span class="spin"></span> Importing ${Math.min(i + 500, mapped.length)} of ${mapped.length}...`;
-          try { const r = await rpc('crm_import_contacts', { p_ws: S.ws.id, p_rows: mapped.slice(i, i + 500), p_tag: $('#itag', m).value.trim() }); created += r.created; updated += r.updated; errors = errors.concat(r.errors || []); }
+          try { const r = await rpc('crm_import_contacts_v15', { p_ws: S.ws.id, p_rows: mapped.slice(i, i + 500), p_tag: $('#itag', m).value.trim() }); created += r.created; updated += r.updated; errors = errors.concat(r.errors || []); }
           catch (er) { errors.push({ row: `${i + 2}-${i + 501}`, error: friendlyError(er) }); }
         }
         btn.innerHTML = `${I('check')} Done`;
@@ -1392,9 +1401,393 @@ async function pageReports() {
 }
 
 /* =====================================================================
+   AUTOMATIONS (Phase 3): list, templates, visual builder, run history
+   ===================================================================== */
+const TRIGGERS = [
+  ['lead.created', 'New lead created', 'lead', 'A new contact arrives as a Lead (forms, Pahina Book, Orders, Store, AI, or added by hand).'],
+  ['contact.created', 'New contact added', 'users', 'Any new contact, whatever the category.'],
+  ['form.submitted', 'Form submitted', 'note', 'Someone sends a form on your Pahina page or website (also when they already exist).'],
+  ['booking.created', 'Booking created', 'cal', 'A new booking from Pahina Book.'],
+  ['booking.cancelled', 'Booking cancelled', 'cal', 'A Pahina Book booking is cancelled.'],
+  ['order.created', 'Order created', 'money', 'A new order from Orders + Stock or Pahina Store.'],
+  ['payment.paid', 'Payment received', 'money', 'An order or booking is marked paid (verified by Pahina Store / Orders / Book).'],
+  ['payment.refunded', 'Payment refunded', 'money', 'A paid order is refunded.'],
+  ['deal.stage_changed', 'Pipeline stage changed', 'pipe', 'A deal moves to another stage.'],
+  ['deal.won', 'Deal won', 'check', 'A deal is marked Won.'],
+  ['deal.lost', 'Deal lost', 'x', 'A deal is marked Lost.'],
+  ['tag.added', 'Tag added', 'tag', 'A tag is added to a contact.'],
+  ['tag.removed', 'Tag removed', 'tag', 'A tag is removed from a contact.'],
+  ['contact.status_changed', 'Category changed', 'users', 'A contact moves to another category, e.g. Qualified or Customer.'],
+  ['contact.updated', 'Contact updated', 'edit', 'Name, email, phone, category, assignment or custom fields change.'],
+  ['task.due', 'Follow-up due', 'alert', 'A task reaches its due time and is not done yet (checked every minute).'],
+  ['task.completed', 'Task completed', 'task', 'A task is marked done.'],
+  ['webhook.received', 'Custom webhook received', 'link', 'n8n, Zapier, Make, GoHighLevel or Facebook Lead Ads (via Zapier) send data to this workflow\'s own link.']
+];
+const TRIG = Object.fromEntries(TRIGGERS.map((t) => [t[0], t]));
+const CONDS = [['has_tag', 'Contact has tag'], ['source_equals', 'Lead source equals'], ['source_contains', 'Lead source contains'], ['status_equals', 'Category equals'], ['stage_equals', 'Deal is in stage'], ['deal_value_gt', 'Deal value is more than'], ['email_exists', 'Contact has an email'], ['phone_exists', 'Contact has a phone number'], ['assigned', 'Contact is assigned to someone'], ['custom_field', 'Custom field matches']];
+const COND = Object.fromEntries(CONDS);
+const ACTS = [['create_task', 'Create task', 'task'], ['add_tag', 'Add tag', 'tag'], ['remove_tag', 'Remove tag', 'tag'], ['change_status', 'Change category', 'check'], ['assign', 'Assign team member', 'users'], ['move_deal', 'Move deal to stage', 'pipe'], ['add_note', 'Add internal note', 'note'], ['send_email', 'Send email', 'mail'], ['notify', 'Send in-app notification', 'bell'], ['send_webhook', 'Send webhook', 'link'], ['update_contact', 'Update contact field', 'edit'], ['update_custom_field', 'Update custom field', 'list'], ['add_to_workflow', 'Start another workflow', 'refresh'], ['create_contact', 'Create contact from webhook data', 'plus']];
+const ACT = Object.fromEntries(ACTS.map((a) => [a[0], a]));
+const RUN_ST = { queued: 'Queued', running: 'Running', waiting: 'Waiting', done: 'Done', stopped: 'Condition not met', skipped: 'Skipped', failed: 'Failed' };
+const runPill = (s) => `<span class="pill" style="${s === 'failed' ? 'background:rgba(220,38,38,.12);color:var(--bad)' : s === 'done' ? 'background:rgba(5,150,105,.14);color:var(--ok)' : s === 'waiting' ? 'background:rgba(217,119,6,.14);color:var(--warn)' : s === 'stopped' || s === 'skipped' ? 'background:rgba(100,116,139,.16);color:#64748b' : ''}">${esc(RUN_ST[s] || s)}</span>`;
+const autoPill = (s) => `<span class="pill" style="${s === 'active' ? 'background:rgba(5,150,105,.14);color:var(--ok)' : s === 'paused' ? 'background:rgba(217,119,6,.14);color:var(--warn)' : 'background:rgba(100,116,139,.16);color:#64748b'}">${esc({ active: 'Active', paused: 'Paused', draft: 'Draft', disabled: 'Off' }[s] || s)}</span>`;
+const minsLabel = (m) => { m = Number(m || 0); return m % 1440 === 0 ? `${m / 1440} day${m / 1440 > 1 ? 's' : ''}` : m % 60 === 0 ? `${m / 60} hour${m / 60 > 1 ? 's' : ''}` : `${m} minute${m > 1 ? 's' : ''}`; };
+const tagName = (id) => (tagById(id) || {}).name || 'a deleted tag';
+const stageName = (id) => { const s = stageById(id); if (!s) return 'a deleted stage'; const p = S.meta.pipelines.find((x) => x.id === s.pipeline_id); return (p ? p.name + ': ' : '') + s.name; };
+function trigSummary(t) {
+  if (!t || !t.type) return 'No trigger yet';
+  let s = (TRIG[t.type] || [0, t.type])[1];
+  if (t.tag_id) s += `: ${tagName(t.tag_id)}`;
+  if (t.stage_id) s += `: ${stageName(t.stage_id)}`;
+  else if (t.pipeline_id) s += ` in ${(S.meta.pipelines.find((p) => p.id === t.pipeline_id) || {}).name || 'a pipeline'}`;
+  if (t.status) s += `: to ${STATUS_NAME[t.status] || t.status}`;
+  if (t.source_contains) s += ` (source has "${t.source_contains}")`;
+  return s;
+}
+function stepSummary(s) {
+  if (s.kind === 'wait') return `Wait ${minsLabel(s.minutes)}`;
+  if (s.kind === 'condition') {
+    const n = s.not ? 'NOT: ' : '';
+    const m = { has_tag: () => `has tag ${tagName(s.tag_id)}`, source_equals: () => `lead source is "${s.value}"`, source_contains: () => `lead source contains "${s.value}"`, status_equals: () => `category is ${STATUS_NAME[s.value] || s.value}`, stage_equals: () => `deal is in ${stageName(s.stage_id)}`, deal_value_gt: () => `deal value is more than ${money(s.value)}`, email_exists: () => 'has an email', phone_exists: () => 'has a phone number', assigned: () => 'is assigned to someone', custom_field: () => `${s.key} ${s.op === 'contains' ? 'contains' : s.op === 'not_empty' ? 'is filled in' : 'equals'}${s.op === 'not_empty' ? '' : ' "' + (s.value || '') + '"'}` };
+    return 'Only if ' + n + (m[s.type] ? m[s.type]() : s.type);
+  }
+  const a = { create_task: () => `Create task "${s.title || 'Follow up'}" due in ${minsLabel(s.due_minutes ?? 1440)}`, add_tag: () => `Add tag ${tagName(s.tag_id)}`, remove_tag: () => `Remove tag ${tagName(s.tag_id)}`, change_status: () => `Set category to ${STATUS_NAME[s.value] || s.value}`, assign: () => s.email === 'round_robin' ? 'Share leads evenly with the team' : s.email ? `Assign to ${memberName(s.email)}` : 'Unassign', move_deal: () => `Move deal to ${stageName(s.stage_id)}`, add_note: () => `Add note "${(s.text || '').slice(0, 50)}"`, send_email: () => `Send email "${s.subject || ''}"`, notify: () => `Notify ${s.to === 'assigned' ? 'the assigned person' : s.to ? memberName(s.to) : 'owners, admins and managers'}: "${s.title || ''}"`, send_webhook: () => `Send webhook to ${(s.url || '').replace(/^https:\/\//, '').slice(0, 40)}`, update_contact: () => `Set ${String(s.field || '').replace(/_/g, ' ')} to "${s.value || ''}"`, update_custom_field: () => `Set ${s.key} to "${s.value || ''}"`, add_to_workflow: () => 'Start another workflow', create_contact: () => 'Create the contact from the webhook data' };
+  return a[s.type] ? a[s.type]() : s.type;
+}
+const stepIcon = (s) => s.kind === 'wait' ? 'cal' : s.kind === 'condition' ? 'search' : (ACT[s.type] || [0, 0, 'gear'])[2];
+
+/* ----- templates (tags are made if missing) ----- */
+const TEMPLATES = [
+  { key: 'welcome', name: 'Welcome new lead', desc: 'A follow-up task in 1 hour, a team alert, and a welcome email (when email is set up).', trigger: { type: 'lead.created' },
+    steps: [{ kind: 'action', type: 'add_tag', _tag: 'Needs Follow-up' }, { kind: 'action', type: 'create_task', title: 'Call {{first_name}} (new lead)', task_type: 'contact_lead', due_minutes: 60, priority: 'high', assign_to: 'contact_owner' }, { kind: 'action', type: 'notify', title: 'New lead: {{full_name}}', body: 'From {{source}}', to: '' }, { kind: 'condition', type: 'email_exists' }, { kind: 'action', type: 'send_email', subject: 'Thanks for reaching out, {{first_name}}!', body: 'Hi {{first_name}},\n\nThank you for your interest in {{business_name}}. We received your message and will get back to you within 24 hours.\n\nTalk soon,\n{{business_name}}' }] },
+  { key: 'booking', name: 'Booking follow-up', desc: 'After a Pahina Book booking, wait 1 day, then remind the team to ask for a review.', trigger: { type: 'booking.created' },
+    steps: [{ kind: 'action', type: 'add_tag', _tag: 'Booked' }, { kind: 'wait', minutes: 1440 }, { kind: 'action', type: 'create_task', title: 'Ask {{first_name}} for a review', task_type: 'follow_up_call', due_minutes: 0, priority: 'normal', assign_to: 'contact_owner' }] },
+  { key: 'won', name: 'Deal won: thank the customer', desc: 'Make them a Customer, add a note and a thank-you task.', trigger: { type: 'deal.won' },
+    steps: [{ kind: 'action', type: 'change_status', value: 'customer' }, { kind: 'action', type: 'add_tag', _tag: 'Existing Customer' }, { kind: 'action', type: 'create_task', title: 'Send thank-you and onboarding to {{first_name}}', task_type: 'onboarding', due_minutes: 120, priority: 'high', assign_to: 'contact_owner' }] },
+  { key: 'paid', name: 'Paid order: say thank you', desc: 'When a payment is verified, tag the buyer and send a thank-you email.', trigger: { type: 'payment.paid' },
+    steps: [{ kind: 'action', type: 'add_tag', _tag: 'Paid Customer' }, { kind: 'action', type: 'send_email', subject: 'Thank you for your order, {{first_name}}!', body: 'Hi {{first_name}},\n\nWe received your payment. Thank you for trusting {{business_name}}!\n\nIf you have any questions, just reply to this email.' }] },
+  { key: 'overdue', name: 'Overdue follow-up alert', desc: 'When a follow-up is due and not done, alert the assigned person.', trigger: { type: 'task.due' },
+    steps: [{ kind: 'action', type: 'notify', title: 'Follow-up due: {{full_name}}', body: 'Open the contact and follow up now.', to: 'assigned' }] },
+  { key: 'fb', name: 'Facebook / Zapier leads', desc: 'Leads sent to this workflow\'s link become contacts, shared evenly with your team.', trigger: { type: 'webhook.received' },
+    steps: [{ kind: 'action', type: 'add_tag', _tag: 'Facebook Lead' }, { kind: 'action', type: 'assign', email: 'round_robin' }, { kind: 'action', type: 'create_task', title: 'Call {{first_name}} (Facebook lead)', task_type: 'contact_lead', due_minutes: 30, priority: 'urgent', assign_to: 'contact_owner' }] },
+  { key: 'qualified', name: 'Qualified lead: move the deal', desc: 'When a contact becomes Qualified, move their deal to the Qualified stage.', trigger: { type: 'contact.status_changed', status: 'qualified' },
+    steps: [{ kind: 'action', type: 'move_deal', _stage: 'Qualified', create_if_missing: true }, { kind: 'action', type: 'create_task', title: 'Send proposal to {{first_name}}', task_type: 'send_proposal', due_minutes: 1440, priority: 'high', assign_to: 'contact_owner' }] }
+];
+async function ensureTag(name) {
+  let t = S.meta.tags.find((x) => x.name.toLowerCase() === name.toLowerCase());
+  if (!t) { t = await q(sb().from('crm_tags').insert({ workspace_id: S.ws.id, name }).select().single()); S.meta.tags.push(t); }
+  return t.id;
+}
+async function fromTemplate(tp) {
+  const steps = [];
+  for (const s0 of tp.steps) {
+    const s = Object.assign({ id: rid() }, s0);
+    if (s._tag) { s.tag_id = await ensureTag(s._tag); delete s._tag; }
+    if (s._stage) { const p = defaultPipe(); const st = p && pipeStages(p.id).find((x) => x.name.toLowerCase() === s._stage.toLowerCase()) || (p && pipeStages(p.id).find((x) => x.kind === 'open')); s.stage_id = st ? st.id : null; delete s._stage; }
+    steps.push(s);
+  }
+  return q(sb().from('crm_automations').insert({ workspace_id: S.ws.id, name: tp.name, description: tp.desc, trigger: tp.trigger, steps, status: 'draft' }).select('id').single());
+}
+const rid = () => Math.random().toString(36).slice(2, 10);
+
+/* ----- list ----- */
+let schedOk = null;
+async function pageAutomations(sub) {
+  const tok = ++S.navTok; const c = $('#content');
+  if (!can.admin()) { c.innerHTML = `<div class="wrap glass card">${emptyState('shield', 'Only Owners and Admins', 'Ask the workspace owner if you need a workflow.')}</div>`; return; }
+  if (sub && sub.startsWith('runs')) return pageRuns();
+  const since = new Date(Date.now() - 7 * 86400000).toISOString();
+  const [autos, runs7, st] = await Promise.all([
+    q(sb().from('crm_automations').select('*').eq('workspace_id', S.ws.id).order('created_at')),
+    q(sb().from('crm_automation_runs').select('automation_id,status').eq('workspace_id', S.ws.id).gte('created_at', since).limit(10000)),
+    rpc('crm_email_status', { p_ws: S.ws.id }).catch(() => ({}))
+  ]);
+  if (tok !== S.navTok) return;
+  schedOk = !!(st && st.scheduler);
+  const cnt = {}; runs7.forEach((r) => { const x = cnt[r.automation_id] = cnt[r.automation_id] || { all: 0, failed: 0 }; x.all++; if (r.status === 'failed') x.failed++; });
+  const failedTotal = runs7.filter((r) => r.status === 'failed').length;
+  c.innerHTML = `<div class="wrap"><div class="row" style="margin-bottom:12px"><div><h1 class="h1">Automations</h1><div class="muted small">Workflows run by themselves inside your database: right away when something happens, and every minute for waits and due follow-ups.</div></div><span class="sp"></span>
+    <a class="btn" href="#/automations/runs">${I('list')} Run history${failedTotal ? ` <span class="pill" style="background:rgba(220,38,38,.12);color:var(--bad)">${failedTotal} failed</span>` : ''}</a><button class="btn pri" id="na">${I('plus')} New workflow</button></div>
+    ${st && st.scheduler === false ? `<div class="note warn small" style="margin-bottom:12px"><b>The every-minute scheduler is off in your Supabase.</b> Workflows still run right away, but waits and "Follow-up due" only run while someone has Pahina CRM open. To fix: Supabase, Database, Extensions, turn on <b>pg_cron</b>, then run the Pahina engine once more (Pahina Connect, Step 4).</div>` : ''}
+    ${st && st.net === false ? `<div class="note warn small" style="margin-bottom:12px">Emails and webhooks need <b>pg_net</b>: Supabase, Database, Extensions, turn on pg_net.</div>` : ''}
+    ${autos.length ? `<div class="list glass card" style="padding:6px 14px">${autos.map((a) => { const k = cnt[a.id] || { all: 0, failed: 0 }; return `<div class="li"><div style="width:36px;height:36px;border-radius:11px;display:grid;place-items:center;background:var(--acc-soft);color:var(--acc);flex:none">${I((TRIG[a.trigger.type] || [0, 0, 'refresh'])[2])}</div>
+      <a href="#/automation/${a.id}" style="flex:1;min-width:0;text-decoration:none;color:inherit"><b>${esc(a.name)}</b> ${autoPill(a.status)}<div class="small muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">When: ${esc(trigSummary(a.trigger))}, then ${a.steps.length} step${a.steps.length === 1 ? '' : 's'}</div>
+      <div class="small faint">${k.all} runs in 7 days${k.failed ? `, <span style="color:var(--bad)">${k.failed} failed</span>` : ''}${a.last_run_at ? ', last ' + ago(a.last_run_at) : ''}</div></a>
+      <button class="btn sm ${a.status === 'active' ? '' : 'pri'}" data-tg="${a.id}" data-st="${a.status}">${a.status === 'active' ? 'Pause' : 'Activate'}</button>
+      <button class="btn sm ghost icon" data-mn="${a.id}" aria-label="More">${I('down')}</button></div>`; }).join('')}</div>`
+      : `<div class="glass card">${emptyState('refresh', 'No workflows yet', 'Start from a ready-made template. You can change every step before you turn it on.', `<button class="btn pri" onclick="document.getElementById('na').click()">${I('plus')} Choose a template</button>`)}</div>`}
+    <div class="note small" style="margin-top:12px">Safe by design: each event runs a workflow only once, there is an hourly limit, workflows cannot start each other forever, and a failed step never breaks the lead, booking or order that started it. Failed steps are retried 3 times, and you get a notification.</div></div>`;
+  $('#na').onclick = () => templatePicker();
+  $$('[data-tg]').forEach((b) => b.onclick = async () => { const on = b.dataset.st !== 'active'; const a = autos.find((x) => x.id === b.dataset.tg); if (on && !a.steps.length) return toast('Add at least one step first.', true); try { await q(sb().from('crm_automations').update({ status: on ? 'active' : 'paused' }).eq('id', b.dataset.tg)); toast(on ? 'Workflow is on.' : 'Paused. Runs that are waiting will stop.'); pageAutomations(); } catch (e) { fail(e); } });
+  $$('[data-mn]').forEach((b) => b.onclick = (e) => dropdown(e.currentTarget, `<button data-v="edit">${I('edit')} Edit</button><button data-v="dup">${I('copy')} Duplicate</button><button data-v="off">${I('x')} Turn off</button><button data-v="del">${I('trash')} Delete</button>`, async (v) => {
+    const a = autos.find((x) => x.id === b.dataset.mn);
+    try {
+      if (v === 'edit') location.hash = '#/automation/' + a.id;
+      if (v === 'dup') { await q(sb().from('crm_automations').insert({ workspace_id: S.ws.id, name: (a.name + ' (copy)').slice(0, 120), description: a.description, trigger: a.trigger, steps: a.steps, settings: a.settings, status: 'draft' })); toast('Copied as a draft.'); pageAutomations(); }
+      if (v === 'off') { await q(sb().from('crm_automations').update({ status: 'disabled' }).eq('id', a.id)); toast('Turned off.'); pageAutomations(); }
+      if (v === 'del') { if (!await confirmBox('Delete this workflow?', 'Its run history is deleted too. Contacts, tasks and notes it made stay.', { ok: 'Delete', danger: true })) return; await q(sb().from('crm_automations').delete().eq('id', a.id)); toast('Deleted.'); pageAutomations(); }
+    } catch (er) { fail(er); }
+  }));
+}
+function templatePicker() {
+  const m = modal(`<h3>New workflow</h3><p class="muted small">Pick a ready-made template or start blank. It starts as a draft, so nothing runs until you click Activate.</p>
+    <div class="grid2" style="margin-top:12px">${TEMPLATES.map((t, i) => `<button class="glass card" data-tp="${i}" style="text-align:left;cursor:pointer;border:1px solid var(--line)"><div class="row" style="gap:8px">${I((TRIG[t.trigger.type] || [0, 0, 'refresh'])[2])}<b>${esc(t.name)}</b></div><div class="small muted" style="margin-top:6px">${esc(t.desc)}</div></button>`).join('')}
+    <button class="glass card" data-tp="blank" style="text-align:left;cursor:pointer;border:1px dashed var(--line2)"><div class="row" style="gap:8px">${I('plus')}<b>Start blank</b></div><div class="small muted" style="margin-top:6px">Choose your own trigger and steps.</div></button></div>
+    <div class="mdf"><button class="btn" data-x>Cancel</button></div>`, { wide: true });
+  $('[data-x]', m).onclick = closeModal;
+  $$('[data-tp]', m).forEach((b) => b.onclick = async () => {
+    b.disabled = true;
+    try {
+      const r = b.dataset.tp === 'blank' ? await q(sb().from('crm_automations').insert({ workspace_id: S.ws.id, name: 'New workflow', trigger: { type: 'lead.created' }, steps: [], status: 'draft' }).select('id').single()) : await fromTemplate(TEMPLATES[+b.dataset.tp]);
+      closeModal(); location.hash = '#/automation/' + r.id;
+    } catch (e) { b.disabled = false; fail(e); }
+  });
+}
+
+/* ----- builder ----- */
+async function pageAutomation(id) {
+  const tok = ++S.navTok; const c = $('#content');
+  if (!can.admin()) return pageAutomations();
+  const [a0, st, others] = await Promise.all([
+    q(sb().from('crm_automations').select('*').eq('id', id).eq('workspace_id', S.ws.id).maybeSingle()),
+    rpc('crm_email_status', { p_ws: S.ws.id }).catch(() => ({})),
+    q(sb().from('crm_automations').select('id,name,status').eq('workspace_id', S.ws.id).neq('id', id))
+  ]);
+  if (tok !== S.navTok) return;
+  if (!a0) { c.innerHTML = `<div class="wrap glass card">${emptyState('refresh', 'Workflow not found', '', '<a class="btn" href="#/automations">Back</a>')}</div>`; return; }
+  const A = JSON.parse(JSON.stringify(a0)); A.settings = A.settings || {};
+  let dirty = false;
+  const markDirty = () => { dirty = true; const b = $('#asv'); if (b) { b.disabled = false; b.textContent = 'Save changes'; } };
+  const draw = () => {
+    const tr = TRIG[A.trigger.type] || [A.trigger.type, A.trigger.type, 'refresh', ''];
+    const hasEmail = A.steps.some((s) => s.type === 'send_email');
+    const endpoint = S.cfg.url.replace(/\/+$/, '') + '/rest/v1/rpc/crm_automation_webhook';
+    c.innerHTML = `<div class="wrap" style="max-width:860px">
+      <div class="row" style="margin-bottom:12px"><a class="btn sm ghost" href="#/automations">${I('back')} Automations</a><span class="sp"></span>${autoPill(A.status)}</div>
+      <div class="glass card" style="margin-bottom:14px"><div class="row"><input class="in" id="an" value="${esc(A.name)}" maxlength="120" style="font-weight:700;font-size:16px;flex:1;min-width:200px"></div>
+        <input class="in" id="ad" value="${esc(A.description || '')}" maxlength="500" placeholder="What this workflow is for (optional)" style="margin-top:8px">
+        <div class="row" style="margin-top:10px"><button class="btn pri" id="asv" ${dirty ? '' : 'disabled'}>${dirty ? 'Save changes' : 'Saved'}</button>
+          <button class="btn" id="aon">${A.status === 'active' ? 'Pause' : 'Activate'}</button><button class="btn" id="ats">${I('search')} Test</button><button class="btn" id="arn">${I('refresh')} Run now on a contact</button>
+          <a class="btn ghost" href="#/automations/runs?w=${A.id}">${I('list')} Runs</a></div></div>
+      ${hasEmail && st && !st.configured ? `<div class="note warn small" style="margin-bottom:12px">This workflow sends email, but email is not set up yet. Set it up in <a href="#/settings/email">Settings, Email</a>, or the email step will fail.</div>` : ''}
+      <div id="flow">
+        <div class="glass card flowc" data-ed="trigger" style="cursor:pointer;border-left:4px solid var(--acc)"><div class="small muted" style="font-weight:700;letter-spacing:.08em">WHEN</div><div class="row" style="margin-top:4px">${I(tr[2])}<b>${esc(trigSummary(A.trigger))}</b><span class="sp"></span>${I('edit')}</div><div class="small faint">${esc(tr[3] || '')}</div>
+          ${A.trigger.type === 'webhook.received' ? `<div class="small" style="margin-top:8px"><b>Your workflow link (POST):</b> <span style="word-break:break-all">${esc(endpoint)}</span><br>Headers: <kbd>apikey</kbd> = your public key, <kbd>Content-Type</kbd> = application/json<br>Body: <span class="code" style="display:block;margin-top:4px">${esc(JSON.stringify({ p_token: A.webhook_token, p_data: { name: 'Juan Dela Cruz', email: 'juan@example.com', phone: '09171234567', source: 'Facebook Lead Ad' } }, null, 2))}</span><button class="btn sm" data-x2="cp" style="margin-top:6px">${I('copy')} Copy body</button> <button class="btn sm danger" data-x2="rk" style="margin-top:6px">New secret token</button></div>` : ''}</div>
+        ${A.steps.map((s, i) => `<div class="flowln"></div><button class="btn sm ghost addb" data-add="${i}">${I('plus')} Add step</button><div class="flowln"></div>
+          <div class="glass card flowc" style="border-left:4px solid ${s.kind === 'condition' ? 'var(--info)' : s.kind === 'wait' ? 'var(--warn)' : 'var(--ok)'}"><div class="row"><span class="small muted" style="font-weight:700;letter-spacing:.08em">${s.kind === 'condition' ? 'ONLY IF' : s.kind === 'wait' ? 'WAIT' : 'DO'}</span><span class="sp"></span>
+            <button class="btn sm ghost icon" data-up="${i}" ${i ? '' : 'disabled'} aria-label="Up">${I('up')}</button><button class="btn sm ghost icon" data-dn="${i}" ${i < A.steps.length - 1 ? '' : 'disabled'} aria-label="Down">${I('down')}</button><button class="btn sm ghost icon" data-ed="${i}" aria-label="Edit">${I('edit')}</button><button class="btn sm ghost icon danger" data-rm="${i}" aria-label="Delete">${I('trash')}</button></div>
+            <div class="row" style="margin-top:2px;cursor:pointer" data-ed="${i}">${I(stepIcon(s))}<b>${esc(stepSummary(s))}</b></div>${s.kind === 'condition' ? '<div class="small faint">If not, the workflow stops here for this contact.</div>' : ''}</div>`).join('')}
+        <div class="flowln"></div><button class="btn addb" data-add="${A.steps.length}">${I('plus')} Add step</button>
+      </div>
+      <div class="glass card" style="margin-top:16px"><div class="h2">Options</div>
+        <label class="row" style="padding:5px 0"><input type="checkbox" class="chk" id="o1" ${A.settings.once_per_contact ? 'checked' : ''}> Run only once per contact</label>
+        <label class="row" style="padding:5px 0">Max runs per hour <input class="in" id="o2" type="number" min="1" max="2000" value="${esc(A.settings.max_per_hour || 200)}" style="width:100px;min-height:30px;padding:4px 8px"></label>
+        <label class="row" style="padding:5px 0"><input type="checkbox" class="chk" id="o3" ${A.settings.notify_success ? 'checked' : ''}> Notify me every time it finishes (failures always notify)</label>
+        <div class="small faint">Text you can use in titles, notes and emails: {{first_name}} {{last_name}} {{full_name}} {{email}} {{phone}} {{company}} {{source}} {{business_name}}</div></div>
+      <div class="row" style="margin-top:12px"><button class="btn danger" id="adl">${I('trash')} Delete workflow</button></div></div>
+      <style>.flowln{width:2px;height:14px;background:var(--line2);margin:0 auto}.addb{display:flex;margin:0 auto}</style>`;
+    $('#an').oninput = () => { A.name = $('#an').value; markDirty(); };
+    $('#ad').oninput = () => { A.description = $('#ad').value; markDirty(); };
+    $('#o1').onchange = (e) => { A.settings.once_per_contact = e.target.checked; markDirty(); };
+    $('#o2').oninput = (e) => { A.settings.max_per_hour = Math.max(1, Math.min(2000, Number(e.target.value || 200))); markDirty(); };
+    $('#o3').onchange = (e) => { A.settings.notify_success = e.target.checked; markDirty(); };
+    $$('[data-add]').forEach((b) => b.onclick = () => addStep(+b.dataset.add));
+    $$('[data-ed]').forEach((b) => b.onclick = (e) => { e.stopPropagation(); const k = b.dataset.ed; if (k === 'trigger') editTrigger(); else editStep(+k); });
+    $$('[data-rm]').forEach((b) => b.onclick = () => { A.steps.splice(+b.dataset.rm, 1); markDirty(); draw(); });
+    $$('[data-up]').forEach((b) => b.onclick = () => { const i = +b.dataset.up; [A.steps[i - 1], A.steps[i]] = [A.steps[i], A.steps[i - 1]]; markDirty(); draw(); });
+    $$('[data-dn]').forEach((b) => b.onclick = () => { const i = +b.dataset.dn; [A.steps[i + 1], A.steps[i]] = [A.steps[i], A.steps[i + 1]]; markDirty(); draw(); });
+    $$('[data-x2]').forEach((b) => b.onclick = async (e) => {
+      e.stopPropagation();
+      if (b.dataset.x2 === 'cp') navigator.clipboard.writeText(JSON.stringify({ p_token: A.webhook_token, p_data: { name: 'Juan Dela Cruz', email: 'juan@example.com', phone: '09171234567', source: 'Facebook Lead Ad' } })).then(() => toast('Copied.'));
+      else { if (!await confirmBox('Make a new secret token?', 'The old token stops working. Update it in n8n, Zapier or Make.', { ok: 'Make new token', danger: true })) return; try { A.webhook_token = await rpc('crm_automation_new_token', { p_automation: A.id }); toast('New token made.'); draw(); } catch (er) { fail(er); } }
+    });
+    $('#asv').onclick = () => save();
+    $('#aon').onclick = async () => { if (A.status !== 'active' && !A.steps.length) return toast('Add at least one step first.', true); if (dirty) { const ok = await save(true); if (!ok) return; } const ns = A.status === 'active' ? 'paused' : 'active'; try { await q(sb().from('crm_automations').update({ status: ns }).eq('id', A.id)); A.status = ns; toast(ns === 'active' ? 'Workflow is on.' : 'Paused.'); draw(); } catch (e) { fail(e); } };
+    $('#ats').onclick = () => testFlow(false);
+    $('#arn').onclick = () => testFlow(true);
+    $('#adl').onclick = async () => { if (!await confirmBox('Delete this workflow?', 'Its run history is deleted too.', { ok: 'Delete', danger: true })) return; try { await q(sb().from('crm_automations').delete().eq('id', A.id)); toast('Deleted.'); location.hash = '#/automations'; } catch (e) { fail(e); } };
+  };
+  async function save(quiet) {
+    const bad = A.steps.find((s) => (['add_tag', 'remove_tag'].includes(s.type) && !s.tag_id) || (s.type === 'move_deal' && !s.stage_id) || (s.type === 'send_webhook' && !/^https:\/\//.test(s.url || '')) || (s.kind === 'condition' && s.type === 'has_tag' && !s.tag_id));
+    if (bad) { toast('One step is not finished: ' + stepSummary(bad), true); return false; }
+    if (!A.name.trim()) { toast('Give the workflow a name.', true); return false; }
+    try { await q(sb().from('crm_automations').update({ name: A.name.trim(), description: A.description || '', trigger: A.trigger, steps: A.steps, settings: A.settings }).eq('id', A.id)); dirty = false; if (!quiet) toast('Saved.'); const b = $('#asv'); if (b) { b.disabled = true; b.textContent = 'Saved'; } return true; }
+    catch (e) { fail(e); return false; }
+  }
+  function editTrigger() {
+    const t = Object.assign({}, A.trigger);
+    const m = modal(`<h3>When should it start?</h3><div class="f" style="margin-top:12px"><label class="l">Trigger</label><select class="in" id="tt">${TRIGGERS.map(([k, n]) => `<option value="${k}" ${t.type === k ? 'selected' : ''}>${n}</option>`).join('')}</select><div class="small faint" id="tth" style="margin-top:4px"></div></div><div id="tf"></div>
+      <div class="mdf"><button class="btn" data-x>Cancel</button><button class="btn pri" data-ok>Use this trigger</button></div>`);
+    const filt = () => {
+      const k = $('#tt', m).value; $('#tth', m).textContent = (TRIG[k] || [])[3] || '';
+      let h = '';
+      if (k === 'tag.added' || k === 'tag.removed') h = `<div class="f"><label class="l">Which tag?</label><select class="in" id="tf_tag"><option value="">Any tag</option>${S.meta.tags.map((x) => `<option value="${x.id}" ${t.tag_id === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></div>`;
+      if (k === 'deal.stage_changed') h = `<div class="f"><label class="l">Moved to which stage?</label><select class="in" id="tf_stage"><option value="">Any stage</option>${S.meta.pipelines.map((p) => `<optgroup label="${esc(p.name)}">${pipeStages(p.id).map((s) => `<option value="${s.id}" ${t.stage_id === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</optgroup>`).join('')}</select></div>`;
+      if (k === 'deal.won' || k === 'deal.lost') h = `<div class="f"><label class="l">Which pipeline?</label><select class="in" id="tf_pipe"><option value="">Any pipeline</option>${S.meta.pipelines.map((p) => `<option value="${p.id}" ${t.pipeline_id === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>`;
+      if (k === 'contact.status_changed') h = `<div class="f"><label class="l">Changed to</label><select class="in" id="tf_st"><option value="">Any category</option>${STATUSES.map(([v, n]) => `<option value="${v}" ${t.status === v ? 'selected' : ''}>${n}</option>`).join('')}</select></div>`;
+      if (['form.submitted', 'lead.created', 'contact.created', 'order.created', 'payment.paid'].includes(k)) h = `<div class="f"><label class="l">Only when the lead source contains (optional)</label><input class="in" id="tf_src" value="${esc(t.source_contains || '')}" placeholder="e.g. Pahina Builder, Pahina Book, Facebook" maxlength="80"></div>`;
+      if (k === 'webhook.received') h = '<div class="note small">After you save, this workflow shows its own secret link. Use it in n8n, Zapier or Make as an HTTP POST. If the data has an email or phone, the contact is created or found automatically.</div>';
+      $('#tf', m).innerHTML = h;
+    };
+    filt(); $('#tt', m).onchange = filt;
+    $('[data-x]', m).onclick = closeModal;
+    $('[data-ok]', m).onclick = () => {
+      const k = $('#tt', m).value; const n = { type: k };
+      const v = (sel) => { const el = $(sel, m); return el ? el.value.trim() : ''; };
+      if (v('#tf_tag')) n.tag_id = v('#tf_tag'); if (v('#tf_stage')) n.stage_id = v('#tf_stage'); if (v('#tf_pipe')) n.pipeline_id = v('#tf_pipe'); if (v('#tf_st')) n.status = v('#tf_st'); if (v('#tf_src')) n.source_contains = v('#tf_src');
+      A.trigger = n; closeModal(); markDirty(); draw();
+    };
+  }
+  function addStep(at) {
+    const m = modal(`<h3>Add a step</h3><div class="grid3" style="margin-top:12px">
+      <button class="glass card" data-k="action" style="cursor:pointer;text-align:left">${I('check')}<b style="display:block;margin-top:6px">Do something</b><span class="small muted">Tag, task, email, move deal...</span></button>
+      <button class="glass card" data-k="condition" style="cursor:pointer;text-align:left">${I('search')}<b style="display:block;margin-top:6px">Only if...</b><span class="small muted">Continue only when a rule is true</span></button>
+      <button class="glass card" data-k="wait" style="cursor:pointer;text-align:left">${I('cal')}<b style="display:block;margin-top:6px">Wait</b><span class="small muted">Minutes, hours or days</span></button></div><div class="mdf"><button class="btn" data-x>Cancel</button></div>`);
+    $('[data-x]', m).onclick = closeModal;
+    $$('[data-k]', m).forEach((b) => b.onclick = () => { const k = b.dataset.k; const s = k === 'wait' ? { id: rid(), kind: 'wait', minutes: 1440 } : k === 'condition' ? { id: rid(), kind: 'condition', type: 'has_tag' } : { id: rid(), kind: 'action', type: 'create_task', title: 'Follow up with {{first_name}}', due_minutes: 1440, priority: 'normal', assign_to: 'contact_owner' }; editStep(null, s, at); });
+  }
+  function editStep(i, fresh, at) {
+    const s = Object.assign({}, fresh || A.steps[i]);
+    const tagOpts = (sel) => S.meta.tags.map((x) => `<option value="${x.id}" ${sel === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('');
+    const stageOpts = (sel) => S.meta.pipelines.map((p) => `<optgroup label="${esc(p.name)}">${pipeStages(p.id).map((x) => `<option value="${x.id}" ${sel === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</optgroup>`).join('');
+    const fieldsFor = () => {
+      const t = s.type;
+      if (s.kind === 'wait') { const m0 = Number(s.minutes || 60); const unit = m0 % 1440 === 0 ? 1440 : m0 % 60 === 0 ? 60 : 1; return `<div class="row"><input class="in" id="w_n" type="number" min="1" value="${m0 / unit}" style="width:120px"><select class="in" id="w_u" style="width:auto">${[[1, 'minutes'], [60, 'hours'], [1440, 'days']].map(([v, n]) => `<option value="${v}" ${v === unit ? 'selected' : ''}>${n}</option>`).join('')}</select></div><div class="small faint" style="margin-top:6px">Waits are checked every minute by the scheduler.</div>`; }
+      if (s.kind === 'condition') {
+        let h = `<div class="f"><label class="l">Rule</label><select class="in" id="c_t">${CONDS.map(([k, n]) => `<option value="${k}" ${t === k ? 'selected' : ''}>${n}</option>`).join('')}</select></div>`;
+        if (t === 'has_tag') h += `<div class="f"><label class="l">Tag</label><select class="in" id="c_tag">${tagOpts(s.tag_id)}</select></div>`;
+        if (t === 'source_equals' || t === 'source_contains') h += `<div class="f"><label class="l">Lead source</label><input class="in" id="c_val" list="srcl3" value="${esc(s.value || '')}"><datalist id="srcl3">${sourcesList().map((x) => `<option value="${esc(x)}">`).join('')}</datalist></div>`;
+        if (t === 'status_equals') h += `<div class="f"><label class="l">Category</label><select class="in" id="c_val">${STATUSES.map(([k, n]) => `<option value="${k}" ${s.value === k ? 'selected' : ''}>${n}</option>`).join('')}</select></div>`;
+        if (t === 'stage_equals') h += `<div class="f"><label class="l">Stage</label><select class="in" id="c_stage">${stageOpts(s.stage_id)}</select></div>`;
+        if (t === 'deal_value_gt') h += `<div class="f"><label class="l">Amount</label><input class="in" id="c_val" type="number" min="0" value="${esc(s.value || 0)}"></div>`;
+        if (t === 'custom_field') h += S.meta.fields.length ? `<div class="grid3"><div class="f"><label class="l">Field</label><select class="in" id="c_key">${S.meta.fields.map((f) => `<option value="${f.key}" ${s.key === f.key ? 'selected' : ''}>${esc(f.label)}</option>`).join('')}</select></div><div class="f"><label class="l">Check</label><select class="in" id="c_op">${[['equals', 'equals'], ['contains', 'contains'], ['not_empty', 'is filled in']].map(([k, n]) => `<option value="${k}" ${s.op === k ? 'selected' : ''}>${n}</option>`).join('')}</select></div><div class="f"><label class="l">Value</label><input class="in" id="c_val" value="${esc(s.value || '')}"></div></div>` : '<div class="note small">Make a custom field first in Settings, Custom fields.</div>';
+        h += `<label class="row small"><input type="checkbox" class="chk" id="c_not" ${s.not ? 'checked' : ''}> Reverse it (continue only if this is NOT true)</label>`;
+        return h;
+      }
+      let h = `<div class="f"><label class="l">Action</label><select class="in" id="a_t">${ACTS.filter(([k]) => k !== 'create_contact' || A.trigger.type === 'webhook.received').map(([k, n]) => `<option value="${k}" ${t === k ? 'selected' : ''}>${n}</option>`).join('')}</select></div>`;
+      if (t === 'add_tag' || t === 'remove_tag') h += `<div class="f"><label class="l">Tag</label><select class="in" id="a_tag">${tagOpts(s.tag_id)}</select></div>`;
+      if (t === 'change_status') h += `<div class="f"><label class="l">New category</label><select class="in" id="a_val">${STATUSES.map(([k, n]) => `<option value="${k}" ${s.value === k ? 'selected' : ''}>${n}</option>`).join('')}</select></div>`;
+      if (t === 'assign') h += `<div class="f"><label class="l">Assign to</label><select class="in" id="a_email"><option value="round_robin" ${s.email === 'round_robin' ? 'selected' : ''}>Share evenly with the team (round robin)</option>${memberOptions(s.email === 'round_robin' ? null : s.email, 'Unassigned')}</select></div>`;
+      if (t === 'create_task') h += `<div class="f"><label class="l">Task title</label><input class="in" id="a_title" value="${esc(s.title || '')}" maxlength="200"></div><div class="grid3"><div class="f"><label class="l">Type</label><select class="in" id="a_tt">${TASK_TYPES.map(([k, n]) => `<option value="${k}" ${s.task_type === k ? 'selected' : ''}>${n}</option>`).join('')}</select></div><div class="f"><label class="l">Due after (minutes)</label><input class="in" id="a_due" type="number" min="0" value="${esc(s.due_minutes ?? 1440)}"></div><div class="f"><label class="l">Priority</label><select class="in" id="a_pr">${['low', 'normal', 'high', 'urgent'].map((p) => `<option ${s.priority === p ? 'selected' : ''}>${p}</option>`).join('')}</select></div></div><div class="f"><label class="l">Assign to</label><select class="in" id="a_as"><option value="contact_owner" ${s.assign_to === 'contact_owner' ? 'selected' : ''}>Whoever the contact is assigned to</option>${memberOptions(s.assign_to === 'contact_owner' ? null : s.assign_to, 'Nobody')}</select></div><div class="small faint">1 hour = 60, 1 day = 1440 minutes.</div>`;
+      if (t === 'move_deal') h += `<div class="f"><label class="l">Move to stage</label><select class="in" id="a_stage">${stageOpts(s.stage_id)}</select></div><label class="row small"><input type="checkbox" class="chk" id="a_cim" ${s.create_if_missing !== false ? 'checked' : ''}> Create a deal if the contact has none</label>`;
+      if (t === 'add_note') h += `<div class="f"><label class="l">Note</label><textarea class="in" id="a_text" maxlength="5000">${esc(s.text || '')}</textarea></div>`;
+      if (t === 'send_email') h += `${st && st.configured ? `<div class="small muted" style="margin-bottom:8px">From: ${esc(st.from)}</div>` : '<div class="note warn small" style="margin-bottom:8px">Email is not set up yet: <a href="#/settings/email">Settings, Email</a>.</div>'}<div class="f"><label class="l">Subject</label><input class="in" id="a_sub" value="${esc(s.subject || '')}" maxlength="200"></div><div class="f"><label class="l">Message</label><textarea class="in" id="a_body" style="min-height:160px">${esc(s.body || '')}</textarea></div><label class="row small"><input type="checkbox" class="chk" id="a_mk" ${s.marketing ? 'checked' : ''}> This is marketing: send only to contacts with marketing consent</label><div class="small faint" style="margin-top:4px">Never sent to contacts who asked to unsubscribe. Marked "sent" only after Resend accepts it.</div>`;
+      if (t === 'notify') h += `<div class="f"><label class="l">Send to</label><select class="in" id="a_to"><option value="">Owners, admins and managers</option><option value="assigned" ${s.to === 'assigned' ? 'selected' : ''}>The person assigned to the contact</option>${uniqMembers().map((e) => `<option value="${esc(e)}" ${s.to === e ? 'selected' : ''}>${esc(memberName(e))}</option>`).join('')}</select></div><div class="f"><label class="l">Title</label><input class="in" id="a_title" value="${esc(s.title || '')}" maxlength="200"></div><div class="f"><label class="l">Details (optional)</label><input class="in" id="a_body" value="${esc(s.body || '')}" maxlength="500"></div>`;
+      if (t === 'send_webhook') h += `<div class="f"><label class="l">Webhook link (https://)</label><input class="in" id="a_url" value="${esc(s.url || '')}" placeholder="https://your-n8n.app/webhook/..."></div><div class="f"><label class="l">Secret (optional, sent as X-Pahina-Secret)</label><input class="in" id="a_sec" value="${esc(s.secret || '')}" maxlength="200"></div><div class="small faint">Sends the contact, deal and trigger data as JSON. The answer is checked within a minute.</div>`;
+      if (t === 'update_contact') h += `<div class="grid2"><div class="f"><label class="l">Field</label><select class="in" id="a_field">${[['source', 'Lead source'], ['contact_type', 'Contact type'], ['company', 'Company'], ['job_title', 'Job title'], ['city', 'City'], ['country', 'Country'], ['website', 'Website'], ['address', 'Address'], ['first_name', 'First name'], ['last_name', 'Last name']].map(([k, n]) => `<option value="${k}" ${s.field === k ? 'selected' : ''}>${n}</option>`).join('')}</select></div><div class="f"><label class="l">New value</label><input class="in" id="a_val" value="${esc(s.value || '')}" maxlength="300"></div></div>`;
+      if (t === 'update_custom_field') h += S.meta.fields.length ? `<div class="grid2"><div class="f"><label class="l">Custom field</label><select class="in" id="a_key">${S.meta.fields.map((f) => `<option value="${f.key}" ${s.key === f.key ? 'selected' : ''}>${esc(f.label)}</option>`).join('')}</select></div><div class="f"><label class="l">New value</label><input class="in" id="a_val" value="${esc(s.value || '')}" maxlength="500"></div></div>` : '<div class="note small">Make a custom field first in Settings, Custom fields.</div>';
+      if (t === 'add_to_workflow') h += others.filter((o) => o.status === 'active').length ? `<div class="f"><label class="l">Workflow</label><select class="in" id="a_wf">${others.filter((o) => o.status === 'active').map((o) => `<option value="${o.id}" ${s.automation_id === o.id ? 'selected' : ''}>${esc(o.name)}</option>`).join('')}</select></div>` : '<div class="note small">Turn on another workflow first.</div>';
+      if (t === 'create_contact') h += `<div class="f"><label class="l">Lead source</label><input class="in" id="a_src" value="${esc(s.source || 'Webhook')}" maxlength="80"></div><div class="small faint">The webhook data needs an email or phone. (Contacts are also created automatically when it has one.)</div>`;
+      return h;
+    };
+    const m = modal(`<h3>${s.kind === 'wait' ? 'Wait' : s.kind === 'condition' ? 'Only continue if...' : 'Do this'}</h3><div id="sf" style="margin-top:12px"></div><div class="mdf"><button class="btn" data-x>Cancel</button><button class="btn pri" data-ok>${fresh ? 'Add step' : 'Save step'}</button></div>`);
+    const paint = () => { $('#sf', m).innerHTML = fieldsFor(); const sel = $('#c_t', m) || $('#a_t', m); if (sel) sel.onchange = () => { s.type = sel.value; paint(); }; };
+    paint();
+    $('[data-x]', m).onclick = closeModal;
+    $('[data-ok]', m).onclick = () => {
+      const v = (id) => { const el = $('#' + id, m); return el ? (el.type === 'checkbox' ? el.checked : el.value.trim()) : undefined; };
+      const n = { id: s.id || rid(), kind: s.kind };
+      if (s.kind === 'wait') { n.minutes = Math.max(1, Math.min(525600, Math.round(Number(v('w_n') || 1) * Number(v('w_u') || 1)))); }
+      else if (s.kind === 'condition') { n.type = v('c_t'); n.not = !!v('c_not'); ['tag_id:c_tag', 'value:c_val', 'stage_id:c_stage', 'key:c_key', 'op:c_op'].forEach((p) => { const [k, id] = p.split(':'); const x = v(id); if (x !== undefined && x !== '') n[k] = x; }); }
+      else { n.type = v('a_t'); [['tag_id', 'a_tag'], ['value', 'a_val'], ['email', 'a_email'], ['title', 'a_title'], ['task_type', 'a_tt'], ['priority', 'a_pr'], ['assign_to', 'a_as'], ['stage_id', 'a_stage'], ['text', 'a_text'], ['subject', 'a_sub'], ['body', 'a_body'], ['to', 'a_to'], ['url', 'a_url'], ['secret', 'a_sec'], ['field', 'a_field'], ['key', 'a_key'], ['automation_id', 'a_wf'], ['source', 'a_src']].forEach(([k, id]) => { const x = v(id); if (x !== undefined) n[k] = x; });
+        if (v('a_due') !== undefined) n.due_minutes = Math.max(0, Number(v('a_due') || 0)); if (v('a_cim') !== undefined) n.create_if_missing = !!v('a_cim'); if (v('a_mk') !== undefined) n.marketing = !!v('a_mk');
+        if (n.type === 'send_email' && (!n.subject || !n.body)) return toast('Add a subject and a message.', true);
+        if (n.type === 'send_webhook' && !/^https:\/\/\S+$/.test(n.url || '')) return toast('The webhook link must start with https://', true);
+        if (n.type === 'create_task' && !n.title) return toast('Give the task a title.', true);
+        if ((n.type === 'add_tag' || n.type === 'remove_tag') && !n.tag_id) return toast('Create a tag first in Settings, Tags.', true);
+      }
+      if (fresh) A.steps.splice(at, 0, n); else A.steps[i] = n;
+      closeModal(); markDirty(); draw();
+    };
+  }
+  async function testFlow(real) {
+    if (dirty && !(await save(true))) return;
+    const m = modal(`<h3>${real ? 'Run now on a contact' : 'Test this workflow'}</h3><p class="muted small">${real ? 'Runs every step for real on the contact you pick, even if the workflow is paused.' : 'Shows what would happen for a contact. Nothing is changed and no email is sent.'}</p><div class="f" style="margin-top:10px"><label class="l">Contact</label><div id="tc"></div></div><div id="tr"></div><div class="mdf"><button class="btn" data-x>Close</button><button class="btn pri" data-ok>${real ? 'Run now' : 'Test'}</button></div>`);
+    const getC = contactPicker(m, '#tc', null);
+    $('[data-x]', m).onclick = closeModal;
+    $('[data-ok]', m).onclick = async () => {
+      const cid = getC(); if (!cid) return toast('Pick a contact.', true);
+      try {
+        if (real) { if (!await confirmBox('Run it for real?', 'Tags, tasks, emails and other steps will really happen for this contact.', { ok: 'Run now' })) return; const r = await rpc('crm_automation_run_now', { p_automation: A.id, p_contact: cid }); toast('Run ' + (RUN_ST[r.status] || r.status) + '.'); location.hash = '#/automations/runs?w=' + A.id; return; }
+        const r = await rpc('crm_automation_test', { p_automation: A.id, p_contact: cid });
+        $('#tr', m).innerHTML = `<div class="list" style="margin-top:10px">${r.length ? r.map((x) => `<div class="li">${I(x.kind === 'condition' ? 'search' : x.kind === 'wait' ? 'cal' : 'check')}<div><b>Step ${x.step}:</b> ${esc(stepSummary(A.steps[x.step - 1]))}<div class="small ${/not met/.test(x.result) ? '' : 'muted'}" style="${/not met/.test(x.result) ? 'color:var(--bad)' : ''}">${esc(x.result)}${x.preview ? ': "' + esc(x.preview) + '"' : ''}</div></div></div>`).join('') : '<div class="small muted">No steps yet.</div>'}</div>`;
+      } catch (e) { fail(e); }
+    };
+  }
+  draw();
+  window.onbeforeunload = () => (dirty ? 'You have unsaved changes.' : undefined);
+}
+
+/* ----- run history ----- */
+async function pageRuns() {
+  const tok = ++S.navTok; const c = $('#content');
+  const params = new URLSearchParams(location.hash.split('?')[1] || '');
+  const wf = params.get('w') || ''; const stf = params.get('s') || '';
+  const autos = await q(sb().from('crm_automations').select('id,name').eq('workspace_id', S.ws.id));
+  let x = sb().from('crm_automation_runs').select('*').eq('workspace_id', S.ws.id).order('id', { ascending: false }).limit(200);
+  if (wf) x = x.eq('automation_id', wf); if (stf) x = x.eq('status', stf);
+  const runs = await q(x);
+  if (tok !== S.navTok) return;
+  const cids = [...new Set(runs.map((r) => r.contact_id).filter(Boolean))];
+  const cmap = {}; for (let i = 0; i < cids.length; i += 200) (await q(sb().from('crm_contacts').select('id,first_name,last_name,email,phone').in('id', cids.slice(i, i + 200)))).forEach((ct) => (cmap[ct.id] = ct));
+  const an = Object.fromEntries(autos.map((a) => [a.id, a.name]));
+  const link = (w, s) => '#/automations/runs?' + new URLSearchParams(Object.assign(w ? { w } : {}, s ? { s } : {})).toString();
+  c.innerHTML = `<div class="wrap"><div class="row" style="margin-bottom:12px"><a class="btn sm ghost" href="#/automations">${I('back')} Automations</a><h1 class="h1">Run history</h1><span class="sp"></span><button class="btn sm" id="rr">${I('refresh')} Refresh</button></div>
+    <div class="glass card" style="padding:10px;margin-bottom:10px"><div class="row"><select class="in" id="rw" style="width:auto"><option value="">All workflows</option>${autos.map((a) => `<option value="${a.id}" ${wf === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select>
+      <div class="tabs">${[['', 'All'], ['failed', 'Failed'], ['waiting', 'Waiting'], ['done', 'Done'], ['stopped', 'Condition not met'], ['skipped', 'Skipped']].map(([k, n]) => `<button onclick="location.hash='${link(wf, k)}'" class="${stf === k ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>
+    ${runs.length ? `<div class="glass tblwrap"><table class="tbl"><thead><tr><th>When</th><th>Workflow</th><th>Contact</th><th class="hide-m">Started by</th><th>Status</th></tr></thead><tbody>${runs.map((r) => `<tr class="click" data-r="${r.id}"><td class="small">${fmtDate(r.created_at, true)}</td><td><b>${esc(an[r.automation_id] || 'Deleted workflow')}</b></td><td class="small">${r.contact_id && cmap[r.contact_id] ? esc(fullName(cmap[r.contact_id])) : '<span class="faint">None</span>'}</td><td class="hide-m small">${esc((TRIG[r.event_type] || [0, r.event_type === 'manual' ? 'Run now' : r.event_type === 'added_by_workflow' ? 'Another workflow' : r.event_type])[1])}</td><td>${runPill(r.status)}${r.status === 'failed' && r.resume_at ? '<div class="small faint">Retrying automatically</div>' : ''}</td></tr>`).join('')}</tbody></table></div>`
+      : `<div class="glass card">${emptyState('list', 'No runs yet', 'When an active workflow starts, every run shows here with each step it did.')}</div>`}</div>`;
+  $('#rw').onchange = (e) => (location.hash = link(e.target.value, stf));
+  $('#rr').onclick = async () => { try { await rpc('crm_tick_ws', { p_ws: S.ws.id }); } catch (e) {} pageRuns(); };
+  $$('tr[data-r]').forEach((tr) => tr.onclick = () => {
+    const r = runs.find((x) => String(x.id) === tr.dataset.r); const ct = cmap[r.contact_id];
+    const m = modal(`<div class="row"><h3 style="margin:0">${esc(an[r.automation_id] || 'Workflow')}</h3><span class="sp"></span>${runPill(r.status)}</div>
+      <div class="small muted" style="margin-top:4px">${fmtDate(r.created_at, true)}${ct ? `, <a href="#/contact/${r.contact_id}">${esc(fullName(ct))}</a>` : ''}${r.attempts ? `, ${r.attempts} attempt(s)` : ''}</div>
+      ${r.error ? `<div class="note ${r.status === 'failed' ? 'bad' : ''} small" style="margin-top:10px">${esc(r.error)}</div>` : ''}
+      ${r.status === 'waiting' && r.resume_at ? `<div class="note warn small" style="margin-top:10px">Continues ${fmtDate(r.resume_at, true)}.</div>` : ''}
+      <div class="tl" style="margin-top:14px">${(r.log || []).map((l) => `<div class="te ${l.ok === false ? 't-refund' : 't-payment'}"><div class="tt" style="font-weight:500">${esc(l.msg)}</div><div class="tm">${fmtDate(l.at, true)}</div></div>`).join('') || '<div class="small muted">No steps ran.</div>'}</div>
+      <div class="mdf">${r.status === 'failed' ? `<button class="btn pri" id="rtry">${I('refresh')} Retry now</button>` : ''}<button class="btn" data-x>Close</button></div>`);
+    $('[data-x]', m).onclick = closeModal;
+    if ($('#rtry', m)) $('#rtry', m).onclick = async () => { try { const s = await rpc('crm_automation_retry', { p_run: r.id }); toast('Retry: ' + (RUN_ST[s] || s)); closeModal(); pageRuns(); } catch (e) { fail(e); } };
+  });
+}
+
+/* ----- Settings > Email ----- */
+async function setEmail(sv) {
+  if (!can.admin()) { sv.innerHTML = '<div class="note">Only Owners and Admins can set up email.</div>'; return; }
+  const st = await rpc('crm_email_status', { p_ws: S.ws.id });
+  if (!document.body.contains(sv)) return;
+  sv.innerHTML = `<div class="glass card"><div class="row"><div class="h2" style="margin:0">Email for workflows</div><span class="sp"></span>${st.configured ? '<span class="pill" style="background:rgba(5,150,105,.14);color:var(--ok)">Set up</span>' : '<span class="pill">Not set up</span>'}</div>
+    <p class="small muted">Workflows send email with <b>Resend</b> (free: 3,000 emails a month). Your key is kept in a private place in your database. It is never shown again, not even to you.</p>
+    ${st.configured ? `<div class="list small" style="margin-bottom:10px"><div class="li"><b style="width:90px">From</b><span>${esc(st.from)}</span></div><div class="li"><b style="width:90px">Key</b><span>${esc(st.key_hint || '')}</span></div></div>` : ''}
+    <ol class="small" style="padding-left:18px;line-height:1.8"><li>Open <a href="https://resend.com" target="_blank" rel="noopener">resend.com</a> and make a free account.</li><li>To send from your own address (e.g. hello@yourbusiness.com): <b>Domains</b>, <b>Add Domain</b>, and add the records it shows at your domain provider. No domain yet? Use <kbd>onboarding@resend.dev</kbd> as the From address: it only sends to your own Resend email, good for testing.</li><li>Click <b>API Keys</b>, then <b>Create API Key</b> (Sending access). Copy it (starts with <kbd>re_</kbd>).</li><li>Paste it below with your From address, click <b>Save</b>, then <b>Send me a test email</b>.</li></ol>
+    <div class="grid2"><div class="f"><label class="l">Resend API key ${st.configured ? '(leave empty to keep the current one)' : ''}</label><input class="in" id="ek" type="password" autocomplete="off" placeholder="re_..."></div>
+    <div class="f"><label class="l">From</label><input class="in" id="ef" value="${esc(st.from || '')}" placeholder="Your Business <hello@yourbusiness.com>"></div></div>
+    <div class="row"><button class="btn pri" id="es">Save</button>${st.configured ? `<button class="btn" id="et">${I('mail')} Send me a test email</button><button class="btn danger" id="er">Remove</button>` : ''}<span class="small muted" id="em"></span></div>
+    ${st.net === false ? '<div class="note warn small" style="margin-top:10px">Turn on <b>pg_net</b> in Supabase, Database, Extensions, or emails cannot be sent.</div>' : ''}</div>
+    <div class="note small" style="margin-top:12px">Emails are never sent to contacts who asked to unsubscribe. A workflow email shows on the contact timeline as "sending", then "sent" only after Resend accepts it, or "NOT sent" with the reason. Follow the Data Privacy Act: only email people who gave you their address for this.</div>`;
+  $('#es').onclick = async () => {
+    const k = $('#ek').value.trim(), f = $('#ef').value.trim();
+    if (!st.configured && !k) return toast('Paste your Resend API key.', true);
+    if (!f || !/@/.test(f)) return toast('Type the From address, e.g. Your Business <hello@yourbusiness.com>', true);
+    try { await rpc('crm_email_setup', { p_ws: S.ws.id, p_api_key: k, p_from: f }); toast('Email saved.'); setEmail(sv); }
+    catch (e) { toast(/CRM_BAD_RESEND_KEY/.test(e.message) ? 'That does not look like a Resend key (it starts with re_).' : friendlyError(e), true); }
+  };
+  if ($('#et')) $('#et').onclick = async () => {
+    $('#em').textContent = 'Sending...';
+    try {
+      const r = await rpc('crm_email_test', { p_ws: S.ws.id });
+      let res = null; for (let i = 0; i < 8; i++) { await new Promise((ok) => setTimeout(ok, 2000)); res = await rpc('crm_http_check', { p_id: r.check_id }); if (res.status !== 'pending') break; }
+      $('#em').innerHTML = res.status === 'ok' ? `<span style="color:var(--ok)">Accepted by Resend. Check ${esc(S.who.email)} (and spam).</span>` : res.status === 'failed' ? `<span style="color:var(--bad)">Not sent (${esc(res.code || '')}): ${esc(res.error || 'check your key and From address')}</span>` : 'Still waiting for Resend. Check again in a minute.';
+    } catch (e) { $('#em').textContent = friendlyError(e); }
+  };
+  if ($('#er')) $('#er').onclick = async () => { if (!await confirmBox('Remove email setup?', 'Workflow email steps will fail until you set it up again.', { ok: 'Remove', danger: true })) return; try { await rpc('crm_email_remove', { p_ws: S.ws.id }); toast('Removed.'); setEmail(sv); } catch (e) { fail(e); } };
+}
+
+/* =====================================================================
    SETTINGS
    ===================================================================== */
-const SET_TABS = [['general', 'General', 'gear'], ['team', 'Team', 'users'], ['pipelines', 'Pipelines', 'pipe'], ['fields', 'Custom fields', 'list'], ['tags', 'Tags & sources', 'tag'], ['apps', 'Connected apps', 'link'], ['capture', 'Lead forms & webhooks', 'upload'], ['privacy', 'Privacy & data', 'shield']];
+const SET_TABS = [['general', 'General', 'gear'], ['team', 'Team', 'users'], ['email', 'Email', 'mail'], ['pipelines', 'Pipelines', 'pipe'], ['fields', 'Custom fields', 'list'], ['tags', 'Tags & sources', 'tag'], ['apps', 'Connected apps', 'link'], ['capture', 'Lead forms & webhooks', 'upload'], ['privacy', 'Privacy & data', 'shield']];
 async function pageSettings(tab) {
   ++S.navTok; const c = $('#content');
   c.innerHTML = `<div class="wrap"><h1 class="h1" style="margin-bottom:12px">Settings</h1>
@@ -1402,7 +1795,7 @@ async function pageSettings(tab) {
     ${can.admin() || tab === 'team' || tab === 'privacy' ? '' : '<div class="note warn" style="margin-bottom:12px">Only Owners and Admins can change settings. You can look.</div>'}
     <div id="sv"></div></div>`;
   const sv = $('#sv');
-  const fns = { general: setGeneral, team: setTeam, pipelines: setPipelines, fields: setFields, tags: setTags, apps: setApps, capture: setCapture, privacy: setPrivacy };
+  const fns = { general: setGeneral, team: setTeam, email: setEmail, pipelines: setPipelines, fields: setFields, tags: setTags, apps: setApps, capture: setCapture, privacy: setPrivacy };
   await (fns[tab] || setGeneral)(sv);
 }
 async function saveSettings(patch) {
@@ -1443,6 +1836,7 @@ async function setGeneral(sv) {
 }
 async function setTeam(sv) {
   await loadMeta();
+  if (!document.body.contains(sv)) return;
   const ms = S.meta.members;
   sv.innerHTML = `<div class="glass card"><div class="row"><div class="h2" style="margin:0">Team and client logins</div><span class="sp"></span>${can.admin() ? `<button class="btn pri" id="am">${I('plus')} Add person</button>` : ''}</div>
     <p class="small muted">Each person logs in with their own email at this same CRM link. They only see this workspace.</p>
@@ -1519,6 +1913,7 @@ async function setFields(sv) {
 }
 async function setTags(sv) {
   const counts = {}; try { (await q(sb().from('crm_contact_tags').select('tag_id').eq('workspace_id', S.ws.id).limit(20000))).forEach((r) => (counts[r.tag_id] = (counts[r.tag_id] || 0) + 1)); } catch (e) {}
+  if (!document.body.contains(sv)) return;
   const canTag = can.write(), ro = !can.admin();
   sv.innerHTML = `<div class="glass card"><div class="row"><div class="h2" style="margin:0">Tags</div><span class="sp"></span>${canTag ? `<input class="in" id="tn" placeholder="New tag name" maxlength="60" style="max-width:220px"><input type="color" id="tc" value="#8b5cf6" style="width:40px;height:38px;border:0;background:none"><button class="btn pri" id="ta">${I('plus')} Add</button>` : ''}</div>
     <div class="list" style="margin-top:8px">${S.meta.tags.map((t) => `<div class="li"><input type="color" data-tcol="${t.id}" value="${esc(t.color)}" style="width:28px;height:28px;border:0;background:none" ${canTag ? '' : 'disabled'}><input class="in" data-tnm="${t.id}" value="${esc(t.name)}" maxlength="60" style="flex:1" ${canTag ? '' : 'disabled'}><a class="small" href="#/contacts" data-tf="${t.id}">${counts[t.id] || 0} contacts</a>${can.del() ? `<button class="btn sm danger" data-tdel="${t.id}">${I('trash')}</button>` : ''}</div>`).join('') || '<div class="small muted">No tags yet.</div>'}</div></div>
@@ -1535,6 +1930,7 @@ async function setTags(sv) {
 async function setApps(sv) {
   let items = [];
   try { items = await rpc('crm_linkable'); } catch (e) { sv.innerHTML = `<div class="note bad">${esc(friendlyError(e))}</div>`; return; }
+  if (!document.body.contains(sv)) return;
   const ro = !can.admin();
   const nm = { book: 'Pahina Book', orders: 'Orders + Stock', ai: 'Pahina AI' };
   sv.innerHTML = `<div class="glass card"><div class="h2">Connected Pahina apps</div><p class="small muted">Tick what belongs to <b>${esc(S.ws.name)}</b>. Their bookings, orders and AI chat leads then become contacts here automatically, with a timeline entry. Paid orders and bookings count as collected revenue.</p>
@@ -1555,6 +1951,7 @@ async function setApps(sv) {
 async function setCapture(sv) {
   if (!can.admin()) { sv.innerHTML = '<div class="note">Only Owners and Admins can see the form key.</div>'; return; }
   let key = '', hasSrv = false; try { key = await rpc('crm_workspace_key', { p_ws: S.ws.id }); hasSrv = await rpc('crm_has_server_secret', { p_ws: S.ws.id }).catch(() => false); } catch (e) { return fail(e); }
+  if (!document.body.contains(sv)) return;
   const code = 'PCRM1.' + b64e(JSON.stringify({ u: S.cfg.url, k: S.cfg.anonKey, w: key }));
   const endpoint = S.cfg.url.replace(/\/+$/, '') + '/rest/v1/rpc/crm_capture';
   const sample = JSON.stringify({ p_key: key, p_data: { name: 'Juan Dela Cruz', email: 'juan@example.com', phone: '09171234567', source: 'Facebook Lead Ad', reference: 'unique-id-from-your-tool', message: 'Interested in your service', tags: ['Facebook Lead'] } }, null, 2);
@@ -1602,6 +1999,7 @@ async function setPrivacy(sv) {
   const admin = can.admin();
   let logs = [];
   if (admin) logs = await q(sb().from('crm_audit_log').select('*').eq('workspace_id', S.ws.id).order('created_at', { ascending: false }).limit(60)).catch(() => []);
+  if (!document.body.contains(sv)) return;
   sv.innerHTML = `<div class="glass card"><div class="h2">Privacy (Philippine Data Privacy Act)</div>
     <ul style="padding-left:18px;margin:0;line-height:1.7" class="small"><li>All CRM data is stored in <b>your own Supabase project</b>, not on Pahina servers. You are the data controller for your customers' data.</li>
     <li>Collect only what you need, and tell people why (add a privacy notice to your forms and pages).</li>
