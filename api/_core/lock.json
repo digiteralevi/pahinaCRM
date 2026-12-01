@@ -1,0 +1,8 @@
+{
+  "app": "crm",
+  "name": "Pahina CRM",
+  "allow": "",
+  "caches": [],
+  "workspace": { "param": "c", "store": "pahina-crm-cfg", "probe": ["rpc:crm_whoami", "crm_stages"] },
+  "help": "Owners: paste your Pahina license key. Team members and clients: paste the CRM link your owner sent you below."
+}
